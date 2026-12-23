@@ -52,6 +52,8 @@ namespace HdrSdrBrightness
         private HwndSource _hwndSource;
         private bool _hotkeysRegistered;
         private bool _isInitialized;
+        private BrightnessOsdWindow _osdWindow;
+        private DateTime _lastSyncUtc = DateTime.MinValue;
 
         private class MonitorRowControls
         {
@@ -386,6 +388,7 @@ namespace HdrSdrBrightness
             });
 
             _notifyIcon.ContextMenuStrip = menu;
+            _osdWindow = new BrightnessOsdWindow();
             _notifyIcon.MouseClick += delegate(object s, System.Windows.Forms.MouseEventArgs e)
             {
                 if (e.Button == System.Windows.Forms.MouseButtons.Left)
@@ -488,12 +491,12 @@ namespace HdrSdrBrightness
                 }
                 else if (id == HOTKEY_ID_UP)
                 {
-                    StepAllHdrMonitors(5);
+                    StepAllHdrMonitors(5, true);
                     handled = true;
                 }
                 else if (id == HOTKEY_ID_DOWN)
                 {
-                    StepAllHdrMonitors(-5);
+                    StepAllHdrMonitors(-5, true);
                     handled = true;
                 }
             }
@@ -552,6 +555,7 @@ namespace HdrSdrBrightness
             }
 
             _monitors = latest;
+            _lastSyncUtc = DateTime.UtcNow;
 
             if (structureChanged)
             {
@@ -780,19 +784,36 @@ namespace HdrSdrBrightness
         private void SetAllHdrMonitorsPercent(int percent)
         {
             RefreshMonitors(false);
+            bool anyHdr = false;
             for (int i = 0; i < _monitors.Count; i++)
             {
                 if (_monitors[i].HdrEnabled)
                 {
                     DisplayApi.SetMonitorPercent(_monitors[i], percent, true);
+                    anyHdr = true;
                 }
             }
             RefreshMonitors(false);
+            if (_osdWindow != null)
+            {
+                if (anyHdr)
+                {
+                    _osdWindow.ShowLevel(percent);
+                }
+                else
+                {
+                    _osdWindow.ShowHdrOffHint();
+                }
+            }
         }
 
-        private void StepAllHdrMonitors(int deltaPercent)
+        private void StepAllHdrMonitors(int deltaPercent, bool showOsd)
         {
-            if (_monitors.Count == 0) RefreshMonitors(false);
+            if (_monitors.Count == 0 || (showOsd && (DateTime.UtcNow - _lastSyncUtc).TotalMilliseconds > 600))
+            {
+                RefreshMonitors(false);
+            }
+            int? lastPercent = null;
             for (int i = 0; i < _monitors.Count; i++)
             {
                 var m = _monitors[i];
@@ -802,6 +823,19 @@ namespace HdrSdrBrightness
                     if (target < 0) target = 0;
                     if (target > 100) target = 100;
                     ApplyBrightness(m, target, true, true);
+                    lastPercent = target;
+                    _lastSyncUtc = DateTime.UtcNow;
+                }
+            }
+            if (showOsd && _osdWindow != null)
+            {
+                if (lastPercent.HasValue)
+                {
+                    _osdWindow.ShowLevel(lastPercent.Value);
+                }
+                else
+                {
+                    _osdWindow.ShowHdrOffHint();
                 }
             }
         }
@@ -877,7 +911,7 @@ namespace HdrSdrBrightness
         private void OnWindowMouseWheel(object sender, MouseWheelEventArgs e)
         {
             int step = e.Delta > 0 ? 2 : -2;
-            StepAllHdrMonitors(step);
+            StepAllHdrMonitors(step, false);
             e.Handled = true;
         }
 
@@ -903,6 +937,11 @@ namespace HdrSdrBrightness
             }
             catch { }
 
+            if (_osdWindow != null)
+            {
+                _osdWindow.CloseOsd();
+                _osdWindow = null;
+            }
             if (_notifyIcon != null)
             {
                 _notifyIcon.Visible = false;

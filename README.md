@@ -20,9 +20,10 @@
   - **鼠标滚轮微调**：悬停在滑块窗口上滚动滚轮，按 `±2%` 平滑微调。
   - **一键预设档位**：内置 `夜间 0%`、`25%`、`日常 50%`、`75%`、`最亮 100%` 五档快捷按钮（托盘右键菜单同步提供）。
   - **全局快捷键**：
-    - `Ctrl + Page Up`：SDR 亮度 `+5%`
-    - `Ctrl + Page Down`：SDR 亮度 `-5%`
+    - `Ctrl + Page Up`：SDR 亮度 `+5%`（屏幕中下方弹出 Win11 风格亮度 OSD 指示器）
+    - `Ctrl + Page Down`：SDR 亮度 `-5%`（屏幕中下方弹出 Win11 风格亮度 OSD 指示器）
     - `Ctrl + Alt + B`：呼出 / 隐藏亮度悬浮窗
+- **Win11 风格亮度 OSD 指示器**：通过快捷键或托盘预设调节亮度时，在屏幕**水平居中靠下**位置平滑淡入显示类似笔记本的亮度条（矢量太阳图标 + 进度条 + 百分比数值），**不抢焦点、鼠标可穿透**，1.5 秒无操作自动淡出；若当前未开启 HDR，会温和提示先按 `Win+Alt+B` 开启 HDR。
 - **多显示器支持**：自动枚举所有活动显示器并显示 friendly name 与 HDR 状态徽章，支持同时控制多台 HDR 显示器。
 - **静默开机自启**：支持 `--startup` / `--tray` 参数，开机后直接静默驻留系统托盘并立即注册全局热键，不弹窗打扰桌面。
 - **命令行接口（CLI）**：方便结合 AutoHotkey、Stream Deck、批处理脚本或快捷指令实现自动化调节。
@@ -80,7 +81,7 @@
 
 ### 方式一：直接下载发布包（推荐）
 
-1. 前往本仓库 **Releases** 页面，下载最新的 `HdrSdrBrightness-v1.0.0-win-x64.zip`。
+1. 前往本仓库 **Releases** 页面，下载最新的 `HdrSdrBrightness-v1.1.0-win-x64.zip`。
 2. 解压到一个固定目录（例如 `C:\Tools\HdrSdrBrightness\`，避免之后移动位置导致快捷方式失效）。
 3. 双击 `HdrSdrBrightness.exe` 即可运行。
 4. （可选）右键运行 `scripts\install-shortcuts.ps1`（或在 PowerShell 中执行）可一键创建**桌面快捷方式**与**开机静默自启动**：
@@ -138,6 +139,7 @@ nits = raw × 80 ÷ 1000 = 80 + percent × 4
 ```text
 HdrSdrBrightness/
 ├── DisplayApi.cs                # Windows CCD 显示配置 API 封装（枚举、读取、预览/提交）
+├── BrightnessOsdWindow.cs       # Win11 风格底部居中 OSD 亮度指示器（不抢焦点、点击穿透、淡入淡出）
 ├── Program.cs                   # WPF Fluent 悬浮窗 UI、托盘图标、全局热键与 CLI 入口
 ├── app.ico                      # 多分辨率应用图标（16/24/32/48/64/128/256 px）
 ├── build.bat                    # 零依赖一键编译脚本（调用系统内置 csc.exe）

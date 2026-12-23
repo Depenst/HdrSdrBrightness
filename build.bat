@@ -13,7 +13,7 @@ echo 正在编译 HdrSdrBrightness.exe ...
   /r:"System.Xaml.dll" ^
   /r:"System.Windows.Forms.dll" ^
   /r:"System.Drawing.dll" ^
-  "%~dp0DisplayApi.cs" "%~dp0Program.cs"
+  "%~dp0DisplayApi.cs" "%~dp0BrightnessOsdWindow.cs" "%~dp0Program.cs"
 
 if %ERRORLEVEL% EQU 0 (
     echo 编译成功: %~dp0HdrSdrBrightness.exe
