@@ -24,15 +24,37 @@ namespace HdrSdrBrightness
         private const uint MOD_ALT = 0x0001;
         private const uint MOD_CONTROL = 0x0002;
         private const uint MOD_NOREPEAT = 0x4000;
+        private const uint VK_CONTROL = 0x11;
         private const uint VK_B = 0x42;
         private const uint VK_PRIOR = 0x21; // Page Up
         private const uint VK_NEXT = 0x22;  // Page Down
+
+        private const int HotkeyStepPercent = 1;
+        private const int HoldDelayMs = 260;          // Same crisp hold start as v1.3.0
+        private const int HoldBoostDelayMs = 900;     // Recognize sustained long press and kick into boost
+        private const int HoldNormalIntervalMs = 25;  // Exact v1.3.0 constant speed (40%/s)
+        private const int HoldBoostIntervalMs = 15;   // Fast long-press constant speed (~66%/s)
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref uint attrValue, int attrSize);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DWM_MARGINS { public int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DWM_MARGINS margins);
 
         [DllImport("user32.dll")]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
 
         private StackPanel _monitorsPanel;
         private TextBlock _statusText;
@@ -43,15 +65,22 @@ namespace HdrSdrBrightness
         private bool _isUserDragging;
         private List<MonitorSdrInfo> _monitors = new List<MonitorSdrInfo>();
         private Dictionary<string, MonitorRowControls> _rowMap = new Dictionary<string, MonitorRowControls>();
-        private DispatcherTimer _commitTimer;
+        private DispatcherTimer _tooltipTimer;
         private DispatcherTimer _syncTimer;
-        private MonitorSdrInfo _pendingCommitMonitor;
-        private int _pendingCommitPercent;
+        private Thread _holdKeyThread;
+        private readonly AutoResetEvent _holdKeySignal = new AutoResetEvent(false);
+        private volatile bool _holdThreadExit;
+        private volatile bool _flyoutVisibleVolatile;
+        private volatile int _heldDirection; // +1 for PageUp, -1 for PageDown, 0 when idle
+        private volatile int _heldKeyVk;
+        private int _holdStartTick;
+        private AsyncBrightnessController _brightnessWorker;
         private System.Windows.Forms.NotifyIcon _notifyIcon;
         private System.Drawing.Icon _trayIcon;
         private HwndSource _hwndSource;
         private bool _hotkeysRegistered;
         private bool _isInitialized;
+        private bool _monitorsDirty;
         private BrightnessOsdWindow _osdWindow;
         private DateTime _lastSyncUtc = DateTime.MinValue;
 
@@ -70,14 +99,16 @@ namespace HdrSdrBrightness
         public SliderFlyoutWindow()
         {
             Title = "HDR → SDR 亮度调节器";
-            Width = 380;
+            Width = 360;
             SizeToContent = SizeToContent.Height;
             WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
-            Background = Brushes.Transparent;
+            AllowsTransparency = false; // Full Direct3D Tier 2 GPU acceleration
+            Background = BrushFromHex("#1E2026");
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
             Topmost = true;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
 
             BuildWindowStyleResources();
             BuildLayout();
@@ -86,6 +117,7 @@ namespace HdrSdrBrightness
 
             Loaded += OnWindowLoaded;
             Deactivated += OnWindowDeactivated;
+            IsVisibleChanged += delegate { _flyoutVisibleVolatile = IsVisible; };
             PreviewMouseWheel += OnWindowMouseWheel;
             PreviewKeyDown += OnWindowKeyDown;
             AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler(OnThumbDragStarted));
@@ -160,22 +192,9 @@ namespace HdrSdrBrightness
 
         private void BuildLayout()
         {
-            var outerMargin = new Grid();
-            outerMargin.Margin = new Thickness(12);
-
             var card = new Border();
-            card.Background = BrushFromHex("#F41E2026");
-            card.BorderBrush = BrushFromHex("#3A3F4B");
-            card.BorderThickness = new Thickness(1);
-            card.CornerRadius = new CornerRadius(12);
+            card.Background = BrushFromHex("#1E2026");
             card.Padding = new Thickness(16, 14, 16, 14);
-            card.Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                BlurRadius = 18,
-                ShadowDepth = 4,
-                Opacity = 0.45
-            };
             card.MouseLeftButtonDown += OnCardMouseDown;
 
             var mainStack = new StackPanel();
@@ -241,7 +260,7 @@ namespace HdrSdrBrightness
             // Footer hint bar
             _statusText = new TextBlock
             {
-                Text = "滚轮微调 · 快捷键 Ctrl+PgUp/PgDn (±5%) · Ctrl+Alt+B 呼出",
+                Text = "滚轮微调 · 快捷键 Ctrl+PgUp/PgDn (1% / 长按连调) · Ctrl+Alt+B 呼出",
                 FontSize = 11,
                 Foreground = BrushFromHex("#8A92A3"),
                 Margin = new Thickness(0, 6, 0, 0),
@@ -250,8 +269,7 @@ namespace HdrSdrBrightness
             mainStack.Children.Add(_statusText);
 
             card.Child = mainStack;
-            outerMargin.Children.Add(card);
-            Content = outerMargin;
+            Content = card;
         }
 
         private Button CreateIconButton(string symbol, string tooltip)
@@ -323,35 +341,72 @@ namespace HdrSdrBrightness
             btn.Template = tpl;
             btn.Click += delegate
             {
-                ApplyBrightness(monitor, percent, true, true);
+                ApplyBrightness(monitor, percent, true);
             };
             return btn;
         }
 
         private void InitTimers()
         {
-            _commitTimer = new DispatcherTimer();
-            _commitTimer.Interval = TimeSpan.FromMilliseconds(180);
-            _commitTimer.Tick += delegate
+            _brightnessWorker = new AsyncBrightnessController(delegate(int err)
             {
-                _commitTimer.Stop();
-                if (_pendingCommitMonitor != null && !_isUserDragging)
+                Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    DisplayApi.SetMonitorPercent(_pendingCommitMonitor, _pendingCommitPercent, true);
-                    UpdateTrayTooltip();
-                }
+                    _statusText.Text = string.Format("设置失败 (错误码 {0})，请确认显示器已开启 HDR", err);
+                }));
+            });
+
+            _tooltipTimer = new DispatcherTimer();
+            _tooltipTimer.Interval = TimeSpan.FromMilliseconds(260);
+            _tooltipTimer.Tick += delegate
+            {
+                _tooltipTimer.Stop();
+                UpdateTrayTooltip();
             };
+
+            _holdKeyThread = new Thread(HoldKeyWorkerLoop)
+            {
+                Name = "HdrSdrHoldKeyThread",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+            _holdKeyThread.Start();
 
             _syncTimer = new DispatcherTimer();
             _syncTimer.Interval = TimeSpan.FromMilliseconds(1500);
             _syncTimer.Tick += delegate
             {
-                if (IsVisible && !_isUserDragging && !_commitTimer.IsEnabled)
+                if (IsVisible && !_isUserDragging)
                 {
-                    RefreshMonitors(false);
+                    long lastEnq = _brightnessWorker != null ? _brightnessWorker.LastEnqueueTimestampUtcTicks : 0;
+                    if (lastEnq == 0 || (DateTime.UtcNow.Ticks - lastEnq) > TimeSpan.FromMilliseconds(400).Ticks)
+                    {
+                        RefreshMonitors(false);
+                    }
                 }
             };
             _syncTimer.Start();
+
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            _monitorsDirty = true;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (IsVisible)
+                {
+                    RefreshMonitors(true);
+                }
+            }));
+        }
+
+        private void ScheduleTrayTooltipUpdate()
+        {
+            if (_tooltipTimer == null) return;
+            _tooltipTimer.Stop();
+            _tooltipTimer.Start();
         }
 
         private void InitTrayIcon()
@@ -452,13 +507,20 @@ namespace HdrSdrBrightness
 
             var helper = new WindowInteropHelper(this);
             IntPtr hwnd = helper.EnsureHandle();
+
+            // Native Win11 GPU rounded corners + subtle 1px border
+            int cornerPref = 2; // DWMWCP_ROUND
+            DwmSetWindowAttribute(hwnd, 33, ref cornerPref, sizeof(int));
+            uint borderColor = 0x004B3F3A; // COLORREF BGR for #3A3F4B
+            DwmSetWindowAttribute(hwnd, 34, ref borderColor, sizeof(uint));
+
             _hwndSource = HwndSource.FromHwnd(hwnd);
             if (_hwndSource != null)
             {
                 _hwndSource.AddHook(WndProc);
                 bool hk1 = RegisterHotKey(hwnd, HOTKEY_ID_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_B);
-                bool hk2 = RegisterHotKey(hwnd, HOTKEY_ID_UP, MOD_CONTROL, VK_PRIOR);
-                bool hk3 = RegisterHotKey(hwnd, HOTKEY_ID_DOWN, MOD_CONTROL, VK_NEXT);
+                bool hk2 = RegisterHotKey(hwnd, HOTKEY_ID_UP, MOD_CONTROL | MOD_NOREPEAT, VK_PRIOR);
+                bool hk3 = RegisterHotKey(hwnd, HOTKEY_ID_DOWN, MOD_CONTROL | MOD_NOREPEAT, VK_NEXT);
                 _hotkeysRegistered = hk1 && hk2 && hk3;
                 if (!_hotkeysRegistered)
                 {
@@ -491,16 +553,141 @@ namespace HdrSdrBrightness
                 }
                 else if (id == HOTKEY_ID_UP)
                 {
-                    StepAllHdrMonitors(5, true);
+                    StartOrTapHotkeyStep(HotkeyStepPercent, (int)VK_PRIOR);
                     handled = true;
                 }
                 else if (id == HOTKEY_ID_DOWN)
                 {
-                    StepAllHdrMonitors(-5, true);
+                    StartOrTapHotkeyStep(-HotkeyStepPercent, (int)VK_NEXT);
                     handled = true;
                 }
             }
             return IntPtr.Zero;
+        }
+
+        private void StartOrTapHotkeyStep(int deltaPercent, int keyVk)
+        {
+            // Immediate 1% step on physical press
+            StepAllHdrMonitors(deltaPercent, true);
+
+            // Hand off hold-repeat to dedicated background thread (never starves UI/render thread!)
+            _holdStartTick = Environment.TickCount;
+            _heldKeyVk = keyVk;
+            _heldDirection = deltaPercent;
+            _holdKeySignal.Set();
+        }
+
+        private void HoldKeyWorkerLoop()
+        {
+            while (!_holdThreadExit)
+            {
+                if (_heldDirection == 0)
+                {
+                    _holdKeySignal.WaitOne();
+                    if (_holdThreadExit) break;
+                }
+
+                int lastStepTick = _holdStartTick;
+                bool repeating = false;
+                while (!_holdThreadExit && _heldDirection != 0)
+                {
+                    bool ctrlDown = (GetAsyncKeyState((int)VK_CONTROL) & 0x8000) != 0;
+                    int vk = _heldKeyVk;
+                    bool keyDown = vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+                    if (!ctrlDown || !keyDown)
+                    {
+                        _heldDirection = 0;
+                        _heldKeyVk = 0;
+                        if (_brightnessWorker != null) _brightnessWorker.Flush();
+                        break;
+                    }
+
+                    int now = Environment.TickCount;
+                    int heldMs = unchecked(now - _holdStartTick);
+                    if (!repeating)
+                    {
+                        if (heldMs < HoldDelayMs)
+                        {
+                            Thread.Sleep(5);
+                            continue;
+                        }
+                        repeating = true;
+                    }
+
+                    int intervalMs = (heldMs >= HoldBoostDelayMs) ? HoldBoostIntervalMs : HoldNormalIntervalMs;
+                    if (unchecked(now - lastStepTick) >= intervalMs)
+                    {
+                        lastStepTick = now;
+                        int dir = _heldDirection;
+                        if (dir != 0)
+                        {
+                            StepAllHdrMonitorsFromBackground(dir);
+                        }
+                    }
+
+                    Thread.Sleep(4);
+                }
+            }
+        }
+
+        private void StepAllHdrMonitorsFromBackground(int deltaPercent)
+        {
+            var list = _monitors;
+            if (list == null || list.Count == 0) return;
+
+            int? lastPercent = null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var m = list[i];
+                if (m.HdrEnabled)
+                {
+                    int target = m.SliderPercent + deltaPercent;
+                    if (target < 0) target = 0;
+                    if (target > 100) target = 100;
+                    if (_brightnessWorker != null)
+                    {
+                        _brightnessWorker.Enqueue(m, target);
+                    }
+                    lastPercent = target;
+                    _lastSyncUtc = DateTime.UtcNow;
+                }
+            }
+
+            if (_osdWindow != null)
+            {
+                if (lastPercent.HasValue)
+                {
+                    _osdWindow.ShowLevel(lastPercent.Value);
+                }
+                else
+                {
+                    _osdWindow.ShowHdrOffHint();
+                }
+            }
+
+            // Only notify WPF Dispatcher if flyout card is actually visible
+            if (lastPercent.HasValue && _flyoutVisibleVolatile)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate
+                {
+                    if (!IsVisible) return;
+                    for (int i = 0; i < _monitors.Count; i++)
+                    {
+                        var m = _monitors[i];
+                        if (!m.HdrEnabled) continue;
+                        MonitorRowControls row;
+                        if (_rowMap.TryGetValue(m.Key, out row))
+                        {
+                            _isUpdatingUi = true;
+                            row.Slider.Value = m.SliderPercent;
+                            row.ValueText.Text = string.Format("{0}%", m.SliderPercent);
+                            row.NitsText.Text = string.Format("{0} nits", DisplayApi.PercentToNits(m.SliderPercent));
+                            _isUpdatingUi = false;
+                        }
+                    }
+                    ScheduleTrayTooltipUpdate();
+                }));
+            }
         }
 
         public void ShowAndFocusFlyout()
@@ -555,6 +742,7 @@ namespace HdrSdrBrightness
             }
 
             _monitors = latest;
+            _monitorsDirty = false;
             _lastSyncUtc = DateTime.UtcNow;
 
             if (structureChanged)
@@ -683,7 +871,7 @@ namespace HdrSdrBrightness
                     Minimum = 0,
                     Maximum = 100,
                     SmallChange = 1,
-                    LargeChange = 5,
+                    LargeChange = 1,
                     TickFrequency = 1,
                     IsSnapToTickEnabled = true,
                     Value = m.SliderPercent,
@@ -699,7 +887,7 @@ namespace HdrSdrBrightness
                     if (_rowMap.TryGetValue(monitorKey, out ctrl))
                     {
                         int newPct = (int)Math.Round(e.NewValue);
-                        ApplyBrightness(ctrl.Info, newPct, false, !_isUserDragging);
+                        ApplyBrightness(ctrl.Info, newPct, false);
                     }
                 };
                 stack.Children.Add(slider);
@@ -746,54 +934,56 @@ namespace HdrSdrBrightness
             _isUpdatingUi = false;
         }
 
-        private void ApplyBrightness(MonitorSdrInfo monitor, int percent, bool updateSliderControl, bool scheduleFinalCommit)
+        private void ApplyBrightness(MonitorSdrInfo monitor, int percent, bool updateSliderControl)
         {
             if (monitor == null || !monitor.HdrEnabled) return;
             if (percent < 0) percent = 0;
             if (percent > 100) percent = 100;
 
-            int err = DisplayApi.SetMonitorPercent(monitor, percent, false);
-            if (err != 0)
+            // Instant off-thread commit (finalValue=1 with ~60Hz coalescing for zero-lag response)
+            if (_brightnessWorker != null)
             {
-                _statusText.Text = string.Format("设置失败 (错误码 {0})，请确认显示器已开启 HDR", err);
-                return;
+                _brightnessWorker.Enqueue(monitor, percent);
+            }
+            else
+            {
+                DisplayApi.SetMonitorPercent(monitor, percent, true);
             }
 
-            MonitorRowControls row;
-            if (_rowMap.TryGetValue(monitor.Key, out row))
+            if (IsVisible)
             {
-                _isUpdatingUi = true;
-                if (updateSliderControl)
+                MonitorRowControls row;
+                if (_rowMap.TryGetValue(monitor.Key, out row))
                 {
-                    row.Slider.Value = percent;
+                    _isUpdatingUi = true;
+                    if (updateSliderControl)
+                    {
+                        row.Slider.Value = percent;
+                    }
+                    row.ValueText.Text = string.Format("{0}%", percent);
+                    row.NitsText.Text = string.Format("{0} nits", DisplayApi.PercentToNits(percent));
+                    _isUpdatingUi = false;
                 }
-                row.ValueText.Text = string.Format("{0}%", percent);
-                row.NitsText.Text = string.Format("{0} nits", DisplayApi.PercentToNits(percent));
-                _isUpdatingUi = false;
             }
 
-            _pendingCommitMonitor = monitor;
-            _pendingCommitPercent = percent;
-            if (scheduleFinalCommit)
-            {
-                _commitTimer.Stop();
-                _commitTimer.Start();
-            }
+            ScheduleTrayTooltipUpdate();
         }
 
         private void SetAllHdrMonitorsPercent(int percent)
         {
-            RefreshMonitors(false);
+            if (_monitors.Count == 0 || _monitorsDirty)
+            {
+                RefreshMonitors(false);
+            }
             bool anyHdr = false;
             for (int i = 0; i < _monitors.Count; i++)
             {
                 if (_monitors[i].HdrEnabled)
                 {
-                    DisplayApi.SetMonitorPercent(_monitors[i], percent, true);
+                    ApplyBrightness(_monitors[i], percent, true);
                     anyHdr = true;
                 }
             }
-            RefreshMonitors(false);
             if (_osdWindow != null)
             {
                 if (anyHdr)
@@ -809,7 +999,12 @@ namespace HdrSdrBrightness
 
         private void StepAllHdrMonitors(int deltaPercent, bool showOsd)
         {
-            if (_monitors.Count == 0 || (showOsd && (DateTime.UtcNow - _lastSyncUtc).TotalMilliseconds > 600))
+            StepAllHdrMonitors(deltaPercent, showOsd, false);
+        }
+
+        private void StepAllHdrMonitors(int deltaPercent, bool showOsd, bool isContinuousHold)
+        {
+            if (!isContinuousHold && (_monitors.Count == 0 || _monitorsDirty || (showOsd && (DateTime.UtcNow - _lastSyncUtc).TotalMilliseconds > 2500)))
             {
                 RefreshMonitors(false);
             }
@@ -822,7 +1017,7 @@ namespace HdrSdrBrightness
                     int target = m.SliderPercent + deltaPercent;
                     if (target < 0) target = 0;
                     if (target > 100) target = 100;
-                    ApplyBrightness(m, target, true, true);
+                    ApplyBrightness(m, target, true);
                     lastPercent = target;
                     _lastSyncUtc = DateTime.UtcNow;
                 }
@@ -860,17 +1055,13 @@ namespace HdrSdrBrightness
         private void OnThumbDragStarted(object sender, DragStartedEventArgs e)
         {
             _isUserDragging = true;
-            _commitTimer.Stop();
         }
 
         private void OnThumbDragCompleted(object sender, DragCompletedEventArgs e)
         {
             _isUserDragging = false;
-            if (_pendingCommitMonitor != null)
-            {
-                DisplayApi.SetMonitorPercent(_pendingCommitMonitor, _pendingCommitPercent, true);
-                UpdateTrayTooltip();
-            }
+            if (_brightnessWorker != null) _brightnessWorker.Flush();
+            ScheduleTrayTooltipUpdate();
         }
 
         private void OnCardMouseDown(object sender, MouseButtonEventArgs e)
@@ -910,7 +1101,7 @@ namespace HdrSdrBrightness
 
         private void OnWindowMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            int step = e.Delta > 0 ? 2 : -2;
+            int step = e.Delta > 0 ? 1 : -1;
             StepAllHdrMonitors(step, false);
             e.Handled = true;
         }
@@ -937,6 +1128,20 @@ namespace HdrSdrBrightness
             }
             catch { }
 
+            try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+
+            _holdThreadExit = true;
+            _holdKeySignal.Set();
+            if (_holdKeyThread != null)
+            {
+                try { _holdKeyThread.Join(200); } catch { }
+            }
+            try { _holdKeySignal.Close(); } catch { }
+            if (_brightnessWorker != null)
+            {
+                _brightnessWorker.Dispose();
+                _brightnessWorker = null;
+            }
             if (_osdWindow != null)
             {
                 _osdWindow.CloseOsd();
